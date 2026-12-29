@@ -1,0 +1,98 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Education drive files</title>
+<style>
+body{font:16px/1.5 system-ui,sans-serif;max-width:44rem;margin:auto;padding:1rem;color:#17251f;background:#fbfcfb}
+h1{color:#1d4d3a}button,select,input{font:inherit;padding:.3rem .6rem}
+#drop{display:block;border:2px dashed #1d4d3a;padding:1.5rem;text-align:center;margin:1rem 0}
+li{display:flex;gap:1rem;align-items:center;border-bottom:1px solid #d5ded8;padding:.7rem 0}
+ul{padding:0}img,.ph{width:80px;height:60px;background:#e8eee9;flex:none}
+div.info{flex:1;min-width:0;overflow-wrap:anywhere}progress{width:100%;accent-color:#1d4d3a}.err{color:#a12626}
+</style>
+<h1>Education drive files</h1>
+<p><label>Signed in as <select id="who"><option value="asha-demo">Asha (volunteer)</option><option value="ravi-demo">Ravi (volunteer)</option><option value="meera-demo">Meera (coordinator)</option><option value="guest-demo">Guest (view only)</option></select></label> <span id="net" role="status"></span></p>
+<label id="drop">Choose or drop JPG, PNG or PDF files (10 MB each)<br><input id="pick" type="file" multiple accept="image/jpeg,image/png,application/pdf"></label>
+<label><input type="checkbox" id="slow"> Slow upload (for demo)</label><br>
+<label><input type="checkbox" id="boom"> Make delete fail (to show rollback)</label>
+<p id="msg" class="err" role="alert"></p><ul id="list"></ul>
+<script>
+const $ = id => document.getElementById(id);
+let token = sessionStorage.token || 'asha-demo', me, events, server = [];
+const local = new Map(), hidden = new Set();   // optimistic additions and removals
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+async function api(url, options = {}) {
+  const res = await fetch('/api/' + url, { ...options, headers: { authorization: 'Bearer ' + token, ...options.headers } });
+  const data = await res.json();
+  if (!res.ok) throw Object.assign(new Error(data.error), { status: res.status, data });
+  return data;
+}
+// Retry only network failures and 5xx; other errors are final.
+async function retry(fn, stop) {
+  for (let n = 0;; n++) {
+    try { return await fn(); }
+    catch (e) { if (stop() || (e.status && e.status < 500) || n >= 8) throw e; await sleep(Math.min(500 * 2 ** n, 5000)); }
+  }
+}
+async function upload(f) {
+  const id = crypto.randomUUID(), auth = token;
+  const item = { id, name: f.name, size: f.size, type: f.type, owner: me.name, received: 0, status: 'uploading' };
+  local.set(id, item); render();
+  const stop = () => hidden.has(id) || token !== auth;
+  const call = (url, o) => retry(() => api('uploads/' + id + url, o), stop);
+  try {
+    let at = (await call('', { method: 'POST', body: JSON.stringify(item) })).received;
+    while (at < f.size && !stop()) {
+      try { at = (await call('/chunk?offset=' + at, { method: 'PUT', body: f.slice(at, at + 262144) })).received; }
+      catch (e) { if (e.status !== 409) throw e; at = e.data.received; }   // resync
+      item.received = at; render();
+      if ($('slow').checked) await sleep(600);
+    }
+    if (!stop()) await call('/complete', { method: 'POST' });
+  } catch (e) {
+    if (!stop()) {
+      local.delete(id); $('msg').textContent = f.name + ' was not uploaded: ' + e.message;
+      api('uploads/' + id, { method: 'DELETE' }).catch(() => {});
+      server = server.filter(x => x.id !== id); render();
+    }
+  }
+}
+async function del(id) {
+  hidden.add(id); render();                                   // optimistic
+  try { await api('uploads/' + id, { method: 'DELETE', headers: $('boom').checked ? { 'x-demo-fail': '1' } : {} });
+    local.delete(id); server = server.filter(x => x.id !== id); }
+  catch (e) { hidden.delete(id); $('msg').textContent = 'Delete undone: ' + e.message;   // rollback
+    const item = local.get(id); if (item && item.received < item.size) $('msg').textContent += '. Upload it again to finish.'; }
+  render();
+}
+function el(tag, props = {}, ...kids) { const n = Object.assign(document.createElement(tag), props); n.append(...kids); return n; }
+function render() {
+  const all = new Map(local);
+  server.forEach(x => all.set(x.id, x));
+  $('list').replaceChildren(...[...all.values()].filter(x => !hidden.has(x.id)).map(x => {
+    const ready = x.status === 'ready', src = kind => `/api/uploads/${x.id}/${kind}?token=${token}`;
+    const info = el('div', { className: 'info' },
+      ready ? el('a', { href: src('file'), target: '_blank', textContent: x.name }) : el('strong', { textContent: x.name }),
+      el('div', { textContent: `${x.owner} · ${Math.ceil(x.size / 1024)} KB · ${ready ? 'Ready' : x.received < x.size ? 'Uploading' : 'Checking'}` }));
+    if (!ready) info.append(el('progress', { max: x.size, value: x.received }));
+    const row = el('li', {}, ready ? el('img', { src: src('thumb'), alt: '' }) : el('span', { className: 'ph' }), info);
+    if (me.role === 'coordinator' || (me.role === 'volunteer' && x.owner === me.name))
+      row.append(el('button', { textContent: ready ? 'Delete' : 'Cancel', onclick: () => del(x.id) }));
+    return row;
+  }));
+}
+async function signIn() {
+  events?.close(); local.clear(); hidden.clear(); server = []; $('msg').textContent = '';
+  sessionStorage.token = $('who').value = token;
+  me = await api('me');
+  $('drop').hidden = me.role === 'viewer'; render();
+  events = new EventSource('/api/events?token=' + token);
+  events.onopen = () => $('net').textContent = 'Live';
+  events.onerror = () => $('net').textContent = 'Reconnecting…';
+  events.onmessage = e => { server = JSON.parse(e.data); server.forEach(x => x.status === 'ready' && local.delete(x.id)); render(); };
+}
+const add = files => me.role !== 'viewer' && [...files].forEach(upload);
+$('pick').onchange = e => { add(e.target.files); e.target.value = ''; };
+$('drop').ondragover = e => e.preventDefault();
+$('drop').ondrop = e => { e.preventDefault(); add(e.dataTransfer.files); };
+$('who').onchange = () => { token = $('who').value; signIn(); };
+signIn();
+</script></html>
